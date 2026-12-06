@@ -46,7 +46,7 @@ jobs:
           jq -r '.[] | select(.mode == "disabled") | "- \(.destination): skipped — \(.reason)"' config/mirrors.json >> "$GITHUB_STEP_SUMMARY"
   sync:
     needs: plan
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/infra/fix-project-fork-api-reliability' && inputs.dry_run && needs.plan.outputs.count != '0'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.plan.outputs.count != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -80,55 +80,9 @@ jobs:
           permission-administration: read
           permission-contents: write
           permission-workflows: write
-      - name: Probe API access without writing refs
+      - run: python3 scripts/sync-mirror.py "$SYNC_REPOSITORY"
         env:
-          WORKFLOW_TOKEN: ${{ github.token }}
-          MIRROR_APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SYNC_READ_TOKEN: ${{ github.token }}
           SYNC_REPOSITORY: ${{ matrix.repository }}
-        run: |
-          python3 - <<'PYPROBE'
-          import json
-          import os
-          from pathlib import Path
-          from urllib.error import HTTPError
-          from urllib.request import HTTPRedirectHandler, Request, build_opener
-
-          class NoRedirect(HTTPRedirectHandler):
-              def redirect_request(self, *args, **kwargs):
-                  return None
-
-          opener = build_opener(NoRedirect())
-          target = os.environ["SYNC_REPOSITORY"]
-          entry = next(item for item in json.loads(Path("config/mirrors.json").read_text())
-                       if item["destination"].split("/")[1] == target)
-          for credential in ("WORKFLOW_TOKEN", "MIRROR_APP_TOKEN"):
-              for name, path in (
-                  ("source", f"repos/{entry['source']}"),
-                  ("destination", f"repos/{entry['destination']}"),
-                  ("deployments", f"repos/{entry['destination']}/deployments?per_page=1"),
-                  ("actions", f"repos/{entry['destination']}/actions/permissions"),
-              ):
-                  request = Request("https://api.github.com/" + path, headers={
-                      "Authorization": "Bearer " + os.environ[credential],
-                      "Accept": "application/vnd.github+json",
-                  })
-                  try:
-                      with opener.open(request, timeout=15) as response:
-                          data = json.load(response)
-                          if name == "destination":
-                              parent = data.get("parent") or {}
-                              data = {key: parent.get(key) for key in
-                                      ("id", "full_name", "visibility", "archived", "disabled", "default_branch")}
-                          elif name == "source":
-                              data = {"id": data["id"], "visibility": data["visibility"]}
-                          elif name == "actions":
-                              data = {"enabled": data["enabled"]}
-                          else:
-                              data = {"records": len(data)}
-                          print(credential, name, response.status, "limit",
-                                response.headers.get("X-RateLimit-Limit"), data)
-                  except HTTPError as error:
-                      with error:
-                          print(credential, name, error.code, "limit", error.headers.get("X-RateLimit-Limit"),
-                                "accepted", error.headers.get("X-Accepted-GitHub-Permissions"))
-          PYPROBE
+          SYNC_DRY_RUN: ${{ inputs.dry_run || false }}

@@ -6,9 +6,12 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+from http.client import IncompleteRead
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ORG = "UHRET"
 ORG_ID = 334489527
@@ -21,7 +24,9 @@ SECRET = re.compile(
 )
 LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
 REVIEW_FILE = re.compile(r"^(?:copying|licen[cs]e|notice|copyright|attribution|sources)(?:[._-].*)?$", re.I)
-MAX_RATE_LIMIT_WAIT = 120
+MAX_API_ATTEMPTS = 3
+MAX_API_RETRY_WAIT = 120
+TRANSIENT_HTTP = (408, 500, 502, 503, 504)
 
 
 class SyncError(Exception):
@@ -43,6 +48,7 @@ def report(message):
 
 def git(directory, *args, authenticated=False, data=None):
     env = os.environ.copy()
+    env.pop("SYNC_READ_TOKEN", None)
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
                GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/bin/false", GH_PROMPT_DISABLED="1")
     options = ["-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
@@ -83,62 +89,78 @@ def read_git(directory, description, *args, authenticated=False):
         time.sleep(2)
 
 
-def public_api_rate_limit(error):
-    if error.code not in (403, 429):
+class NoApiRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # A redirect must never forward the token or substitute another repository.
         return None
-    retry_after = error.headers.get("Retry-After", "")
-    primary = error.headers.get("X-RateLimit-Remaining") == "0"
-    if not primary and not retry_after and error.code == 403:
-        message = error.read(4096).lower()
-        if b"secondary rate limit" not in message and b"rate limit exceeded" not in message:
-            return None
-    delay = max(1, int(retry_after)) if retry_after.isdecimal() else 60
-    if primary:
-        reset = error.headers.get("X-RateLimit-Reset", "")
-        if not reset.isdecimal():
-            return "primary", None
-        reset_delay = math.ceil(int(reset) - time.time()) + 1
-        return "primary", max(delay if retry_after else 1, reset_delay)
-    return "secondary or unspecified", delay
 
 
-def public_api(path):
-    for attempt in range(2):
-        delay = 2
+def retry_after_delay(value):
+    if value.isascii() and value.isdecimal():
+        return max(1, int(value))
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(1, math.ceil(date.timestamp() - time.time()))
+    except (ValueError, OverflowError, TypeError):
+        pass
+    return None
+
+
+def api_retry(error, attempt):
+    retry_after = error.headers.get("Retry-After", "").strip()
+    delay = retry_after_delay(retry_after)
+    if error.code in (403, 429):
+        if error.headers.get("X-RateLimit-Remaining") == "0":
+            reset = error.headers.get("X-RateLimit-Reset", "").strip()
+            if reset.isascii() and reset.isdecimal():
+                delay = max(delay or 1, math.ceil(int(reset) - time.time()) + 1)
+            reason = "primary rate limit" if delay is not None else "primary rate limit; the retry window is unknown"
+            return reason, delay
+        if error.code == 429 or retry_after or b"rate limit" in error.read(4096).lower():
+            return "secondary or unspecified rate limit", delay or 60 * 2 ** attempt
+    if error.code in TRANSIENT_HTTP:
+        return "transient failure", delay or 2 ** (attempt + 1)
+    return "check visibility and access", None
+
+
+def github_api(path, token_env):
+    token = os.environ.get(token_env)
+    if not token:
+        raise SyncError(f"Missing GitHub API credential: {token_env}.")
+    request = Request(f"https://api.github.com/{path}", headers={
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+    })
+    opener = build_opener(NoApiRedirect())
+    remaining_wait = MAX_API_RETRY_WAIT
+    for attempt in range(MAX_API_ATTEMPTS):
         try:
-            with urlopen(f"https://api.github.com/{path}", timeout=20) as response:
+            with opener.open(request, timeout=20) as response:
                 return json.load(response)
         except HTTPError as error:
             with error:
-                rate_limit = public_api_rate_limit(error)
-            if rate_limit:
-                kind, delay = rate_limit
-                message = f"GitHub public API {kind} rate limit (HTTP {error.code})"
-                if attempt:
-                    raise SyncError(f"{message} persisted after one retry.") from None
-                if delay is None or delay > MAX_RATE_LIMIT_WAIT:
-                    raise SyncError(f"{message}; the retry window is unknown or exceeds {MAX_RATE_LIMIT_WAIT}s.") from None
-                report(f"{message}; retrying once after {delay}s.")
-            elif attempt or error.code not in (500, 502, 503, 504):
-                raise SyncError(f"GitHub public API returned HTTP {error.code}; check visibility and access.") from None
-        except (URLError, TimeoutError):
-            if attempt:
-                raise SyncError("GitHub public API was unreachable after one retry.") from None
+                reason, delay = api_retry(error, attempt)
+            message = f"GitHub API {path} returned HTTP {error.code} ({reason})"
+            if delay is None:
+                raise SyncError(f"{message}.") from None
+        except (URLError, TimeoutError, ConnectionError, IncompleteRead):
+            message = f"GitHub API {path} was unreachable"
+            delay = 2 ** (attempt + 1)
+
+        if attempt == MAX_API_ATTEMPTS - 1:
+            raise SyncError(f"{message} after {attempt} retries.") from None
+        if delay > remaining_wait:
+            raise SyncError(f"{message}; retry delay exceeds the {remaining_wait}s remaining wait budget.") from None
+        report(f"{message}; retrying after {delay}s.")
         time.sleep(delay)
-
-
-def private_api(path):
-    result = subprocess.run(
-        ["gh", "api", "--hostname", "github.com", path],
-        env=os.environ | {"GH_PROMPT_DISABLED": "1"},
-        capture_output=True, timeout=40, check=False,
-    )
-    return json.loads(checked(result, "GitHub App access; check installation, key and repository permissions"))
+        remaining_wait -= delay
 
 
 def verify_settings(entry):
-    source = public_api(f"repos/{entry['source']}")
-    destination = private_api(f"repos/{entry['destination']}")
+    source = github_api(f"repos/{entry['source']}", "SYNC_READ_TOKEN")
+    destination = github_api(f"repos/{entry['destination']}", "GH_TOKEN")
     for repo, role in ((source, "source"), (destination, "destination")):
         if (repository_key(repo.get("full_name")) != repository_key(entry[role])
                 or repo.get("id") != entry[f"{role}_id"]):
@@ -155,9 +177,9 @@ def verify_settings(entry):
         raise SyncError("Destination is no longer a native fork of the configured upstream.")
     if destination.get("has_pages") is not False:
         raise SyncError("Destination Pages is enabled or undetermined.")
-    if public_api(f"repos/{entry['destination']}/deployments?per_page=1") != []:
+    if github_api(f"repos/{entry['destination']}/deployments?per_page=1", "SYNC_READ_TOKEN") != []:
         raise SyncError("Destination has a deployment record. Check hosting integrations.")
-    actions = private_api(f"repos/{entry['destination']}/actions/permissions")
+    actions = github_api(f"repos/{entry['destination']}/actions/permissions", "GH_TOKEN")
     if actions.get("enabled") is not False:
         raise SyncError("Destination Actions is enabled or undetermined.")
     if not source.get("default_branch") or source["default_branch"] != destination.get("default_branch"):

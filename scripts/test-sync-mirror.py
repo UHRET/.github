@@ -8,8 +8,10 @@ import tempfile
 import unittest
 from email.message import Message
 from pathlib import Path
-from urllib.error import HTTPError
-from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPSHandler
+from urllib.response import addinfourl
+from unittest.mock import call, patch
 
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 spec = importlib.util.spec_from_file_location("sync_mirror", Path(__file__).with_name("sync-mirror.py"))
@@ -99,9 +101,18 @@ class SettingsTests(unittest.TestCase):
                       "destination": self.destination["full_name"], "destination_id": 20}
 
     def verify(self, actions=False, deployment=None):
-        with patch.object(mirror, "public_api", side_effect=[self.source, deployment or []]), \
-                patch.object(mirror, "private_api", side_effect=[self.destination, {"enabled": actions}]):
-            return mirror.verify_settings(self.entry)
+        with patch.object(mirror, "github_api", side_effect=[
+            self.source, self.destination, deployment or [], {"enabled": actions},
+        ]) as api:
+            result = mirror.verify_settings(self.entry)
+        source, destination = self.entry["source"], self.entry["destination"]
+        self.assertEqual(api.call_args_list, [
+            call(f"repos/{source}", "SYNC_READ_TOKEN"),
+            call(f"repos/{destination}", "GH_TOKEN"),
+            call(f"repos/{destination}/deployments?per_page=1", "SYNC_READ_TOKEN"),
+            call(f"repos/{destination}/actions/permissions", "GH_TOKEN"),
+        ])
+        return result
 
     def test_settings(self):
         self.assertEqual(self.verify(), "refs/heads/main")
@@ -162,14 +173,6 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(mirror.SyncError, "Default branch settings differ"):
             self.verify()
 
-    def test_auth_failure_redacts_raw_output(self):
-        failure = subprocess.CompletedProcess([], 1, b"", b"do not report credential material")
-        with patch.object(mirror.subprocess, "run", return_value=failure):
-            with self.assertRaises(mirror.SyncError) as raised:
-                mirror.private_api("repos/fixture/repo")
-        self.assertIn("GitHub App access", str(raised.exception))
-        self.assertNotIn("credential material", str(raised.exception))
-
     def test_one_transient_retry(self):
         transient = subprocess.CompletedProcess([], 1, b"", b"connection reset")
         good = subprocess.CompletedProcess([], 0, b"ok", b"")
@@ -178,45 +181,140 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(git.call_count, 2)
 
 
-class PublicApiTests(unittest.TestCase):
+class GitHubApiTests(unittest.TestCase):
+    PATH = "repos/fixture/Project"
+    URL = "https://api.github.com/" + PATH
+
+    def setUp(self):
+        env = patch.dict(os.environ, {"SYNC_READ_TOKEN": "fixture-read", "GH_TOKEN": "fixture-app"})
+        env.start()
+        self.addCleanup(env.stop)
+        reporter = patch.object(mirror, "report")
+        reporter.start()
+        self.addCleanup(reporter.stop)
+        sleeper = patch.object(mirror.time, "sleep")
+        self.sleep = sleeper.start()
+        self.addCleanup(sleeper.stop)
+
     def error(self, status, headers, body=b""):
         message = Message()
         for name, value in headers.items():
             message[name] = value
-        return HTTPError("https://api.github.com/", status, "fixture", message, io.BytesIO(body))
+        return HTTPError(self.URL, status, "fixture", message, io.BytesIO(body))
+
+    def api(self, token_env="SYNC_READ_TOKEN"):
+        return mirror.github_api(self.PATH, token_env)
+
+    def test_first_request_is_authenticated_with_the_selected_credential(self):
+        for env, token in (("SYNC_READ_TOKEN", "fixture-read"), ("GH_TOKEN", "fixture-app")):
+            with self.subTest(env=env), patch.object(mirror, "build_opener") as opener:
+                fetch = opener.return_value.open
+                fetch.return_value = io.BytesIO(b"[]")
+                self.assertEqual(self.api(env), [])
+                fetch.assert_called_once()
+                request = fetch.call_args.args[0]
+                self.assertEqual(request.full_url, self.URL)
+                self.assertEqual(request.get_method(), "GET")
+                self.assertEqual(request.get_header("Authorization"), f"Bearer {token}")
+                self.sleep.assert_not_called()
+
+    def test_missing_read_credential_does_not_fall_back_to_app_or_anonymous_access(self):
+        with patch.dict(os.environ, {"SYNC_READ_TOKEN": ""}), patch.object(mirror, "build_opener") as opener:
+            with self.assertRaisesRegex(mirror.SyncError, "Missing GitHub API credential"):
+                self.api()
+            opener.assert_not_called()
+
+    def test_read_credential_never_reaches_git(self):
+        with patch.object(mirror.subprocess, "run") as run:
+            mirror.git(".", "ls-remote", "https://github.com/fixture/upstream.git")
+            env = run.call_args.kwargs["env"]
+            self.assertNotIn("SYNC_READ_TOKEN", env)
+            self.assertNotIn("GH_TOKEN", env)
+            mirror.git(".", "ls-remote", "https://github.com/UHRET/fixture.git", authenticated=True)
+            env = run.call_args.kwargs["env"]
+            self.assertNotIn("SYNC_READ_TOKEN", env)
+            self.assertEqual(env["GH_TOKEN"], "fixture-app")
+
+    def test_redirect_is_rejected_before_another_request_is_sent(self):
+        for location in ("https://example.invalid/", "https://api.github.com/repositories/123"):
+            with self.subTest(location=location), patch.object(HTTPSHandler, "https_open") as fetch:
+                headers = Message()
+                headers["Location"] = location
+                response = addinfourl(io.BytesIO(b""), headers, self.URL, 301)
+                response.msg = "Moved Permanently"
+                fetch.return_value = response
+                with self.assertRaisesRegex(mirror.SyncError, "HTTP 301"):
+                    self.api()
+                fetch.assert_called_once()
+                self.sleep.assert_not_called()
 
     def test_primary_limit_waits_for_reset_and_retry_after(self):
         headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1030", "Retry-After": "5"}
-        with patch.object(mirror, "urlopen", side_effect=[self.error(403, headers), io.BytesIO(b"[]")]) as request, \
-                patch.object(mirror.time, "time", return_value=1000), \
-                patch.object(mirror.time, "sleep") as sleep, patch.object(mirror, "report"):
-            self.assertEqual(mirror.public_api("repos/fixture/Project"), [])
-            self.assertEqual(request.call_count, 2)
-            sleep.assert_called_once_with(31)
+        with patch.object(mirror, "build_opener") as opener, patch.object(mirror.time, "time", return_value=1000):
+            fetch = opener.return_value.open
+            fetch.side_effect = [self.error(403, headers), io.BytesIO(b"[]")]
+            self.assertEqual(self.api(), [])
+            self.assertEqual(fetch.call_count, 2)
+            self.sleep.assert_called_once_with(31)
 
-    def test_secondary_limit_defaults_to_one_minute_and_only_one_retry(self):
+    def test_secondary_limit_defaults_to_one_minute_and_respects_total_wait_budget(self):
         body = b'{"message":"You have exceeded a secondary rate limit."}'
-        errors = [self.error(403, {}, body), self.error(429, {}, body)]
-        with patch.object(mirror, "urlopen", side_effect=errors) as request, \
-                patch.object(mirror.time, "sleep") as sleep, patch.object(mirror, "report"):
-            with self.assertRaisesRegex(mirror.SyncError, "persisted after one retry"):
-                mirror.public_api("repos/fixture/Project")
-            self.assertEqual(request.call_count, 2)
-            sleep.assert_called_once_with(60)
+        with patch.object(mirror, "build_opener") as opener:
+            fetch = opener.return_value.open
+            fetch.side_effect = [self.error(403, {}, body), self.error(429, {}, body)]
+            with self.assertRaisesRegex(mirror.SyncError, "exceeds the 60s remaining wait budget"):
+                self.api()
+            self.assertEqual(fetch.call_count, 2)
+            self.sleep.assert_called_once_with(60)
 
-    def test_does_not_retry_access_failures_or_excessive_waits(self):
+    def test_secondary_limit_honors_explicit_retry_windows(self):
+        with patch.object(mirror, "build_opener") as opener:
+            fetch = opener.return_value.open
+            fetch.side_effect = [
+                self.error(429, {"Retry-After": "3"}),
+                self.error(429, {"Retry-After": "10"}),
+                io.BytesIO(b"[]"),
+            ]
+            self.assertEqual(self.api(), [])
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(self.sleep.call_args_list, [call(3), call(10)])
+
+    def test_transient_errors_honor_http_date_and_retry_network_failures(self):
+        with patch.object(mirror, "build_opener") as opener, patch.object(mirror.time, "time", return_value=1000):
+            fetch = opener.return_value.open
+            fetch.side_effect = [
+                self.error(503, {"Retry-After": "Thu, 01 Jan 1970 00:17:10 GMT"}),
+                URLError("temporary DNS error"),
+                io.BytesIO(b"[]"),
+            ]
+            self.assertEqual(self.api("GH_TOKEN"), [])
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(self.sleep.call_args_list, [call(30), call(4)])
+
+    def test_persistent_transient_failures_stop_after_two_retries(self):
+        with patch.object(mirror, "build_opener") as opener:
+            fetch = opener.return_value.open
+            fetch.side_effect = [self.error(503, {"Retry-After": "invalid"}) for _ in range(3)]
+            with self.assertRaisesRegex(mirror.SyncError, "HTTP 503 .* after 2 retries"):
+                self.api()
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(self.sleep.call_args_list, [call(2), call(4)])
+
+    def test_does_not_retry_access_failures_or_excessive_waits_and_redacts_body(self):
         cases = [
-            (self.error(403, {}, b"Forbidden"), "check visibility and access"),
-            (self.error(429, {"Retry-After": "121"}), "exceeds 120s"),
+            (self.error(403, {}, b"Forbidden: omit credential material"), "check visibility and access"),
+            (self.error(429, {"Retry-After": "121"}), "exceeds the 120s remaining wait budget"),
             (self.error(403, {"X-RateLimit-Remaining": "0"}), "retry window is unknown"),
         ]
         for error, expected in cases:
-            with self.subTest(expected=expected), patch.object(mirror, "urlopen", side_effect=error) as request, \
-                    patch.object(mirror.time, "sleep") as sleep:
-                with self.assertRaisesRegex(mirror.SyncError, expected):
-                    mirror.public_api("repos/fixture/Project")
-                request.assert_called_once()
-                sleep.assert_not_called()
+            with self.subTest(expected=expected), patch.object(mirror, "build_opener") as opener:
+                fetch = opener.return_value.open
+                fetch.side_effect = error
+                with self.assertRaisesRegex(mirror.SyncError, expected) as raised:
+                    self.api()
+                self.assertNotIn("credential material", str(raised.exception))
+                fetch.assert_called_once()
+                self.sleep.assert_not_called()
 
 
 class GitTests(unittest.TestCase):
